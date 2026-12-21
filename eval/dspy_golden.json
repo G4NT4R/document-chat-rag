@@ -1,0 +1,47 @@
+[
+  {
+    "question": "What is DSPy?",
+    "expected_pages": [1, 2, 4],
+    "expected_keywords": ["dspy", "programming model", "language models"]
+  },
+  {
+    "question": "What are the three core abstractions introduced in DSPy?",
+    "expected_pages": [1, 4, 5],
+    "expected_keywords": ["signatures", "modules", "teleprompters"]
+  },
+  {
+    "question": "How does DSPy use natural language signatures?",
+    "expected_pages": [4, 17],
+    "expected_keywords": ["signature", "prompting", "finetuning"]
+  },
+  {
+    "question": "What is a teleprompter in DSPy?",
+    "expected_pages": [6, 7, 8, 28, 29],
+    "expected_keywords": ["teleprompter", "optimization", "compile"]
+  },
+  {
+    "question": "What results does DSPy report on GSM8K math word problems?",
+    "expected_pages": [8, 9, 30],
+    "expected_keywords": ["gsm8k", "math", "accuracy"]
+  },
+  {
+    "question": "What is the HotPotQA case study about?",
+    "expected_pages": [10, 11],
+    "expected_keywords": ["hotpotqa", "multi-hop", "retrieval"]
+  },
+  {
+    "question": "How does bootstrapping work in DSPy?",
+    "expected_pages": [6, 7, 28],
+    "expected_keywords": ["bootstrap", "demonstrations"]
+  },
+  {
+    "question": "What does the paper say about hard-coded prompt templates?",
+    "expected_pages": [2, 18, 24],
+    "expected_keywords": ["prompt templates", "hard-coded"]
+  },
+  {
+    "question": "Summarize this document in 5 bullet points.",
+    "expected_pages": [],
+    "expected_keywords": ["dspy"]
+  }
+]
