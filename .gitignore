@@ -31,3 +31,8 @@ storage/
 
 # Notebooks checkpoints
 .ipynb_checkpoints/
+
+# Tool caches and eval outputs
+.pytest_cache/
+.ruff_cache/
+eval/results.json

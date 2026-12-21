@@ -7,14 +7,11 @@ Run:
 
 import base64
 import gc
-import hashlib
 import json
 import os
-import re
 import shutil
 import tempfile
 import uuid
-from pathlib import Path
 from typing import Any
 from urllib.error import URLError
 from urllib.request import urlopen
@@ -27,6 +24,7 @@ from llama_index.core import (
     get_response_synthesizer,
     load_index_from_storage,
 )
+
 try:
     from llama_index.core import SimpleDirectoryReader
 except Exception:  # pragma: no cover - compatibility fallback
@@ -41,6 +39,8 @@ from src.rag_utils import (
     build_qa_prompt,
     build_source_payload,
     condense_question,
+    file_signature,
+    get_persist_dir,
     is_overview_query,
     needs_history,
     pick_default_model_index,
@@ -168,16 +168,6 @@ def check_ollama_status(base_url: str) -> tuple[bool, str]:
         return False, f"Ollama check failed: {e}"
 
 
-def _safe_slug(value: str) -> str:
-    return re.sub(r"[^a-zA-Z0-9._-]+", "-", value).strip("-") or "model"
-
-
-def get_persist_dir(*, file_sig: str, embed_model_name: str) -> Path:
-    digest = hashlib.sha256(f"{file_sig}::{embed_model_name}".encode("utf-8")).hexdigest()[:16]
-    model_slug = _safe_slug(embed_model_name)
-    return Path(DEFAULT_PERSIST_DIR) / f"{digest}-{model_slug}"
-
-
 def get_index_for_file(
     *,
     file_sig: str,
@@ -196,7 +186,9 @@ def get_index_for_file(
     Settings.chunk_size = 1024
     Settings.chunk_overlap = 128
 
-    persist_dir = get_persist_dir(file_sig=file_sig, embed_model_name=embed_model_name)
+    persist_dir = get_persist_dir(
+        file_sig=file_sig, embed_model_name=embed_model_name, base_dir=DEFAULT_PERSIST_DIR
+    )
     loaded_from_disk = False
 
     if persist_index and persist_dir.exists():
@@ -337,8 +329,7 @@ with st.sidebar:
 
     if uploaded_file:
         file_bytes = uploaded_file.getvalue()
-        file_hash = hashlib.sha256(file_bytes).hexdigest()[:16]
-        file_sig = f"{uploaded_file.name}:{uploaded_file.size}:{file_hash}"
+        file_sig = file_signature(uploaded_file.name, file_bytes)
         selected_model = (llm_model or "").strip() or DEFAULT_OLLAMA_MODEL
         settings_sig = (
             f"{file_sig}|model={selected_model}|embed={DEFAULT_EMBED_MODEL}|top_k={top_k}|"

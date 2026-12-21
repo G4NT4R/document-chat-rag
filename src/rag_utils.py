@@ -3,7 +3,9 @@
 Kept free of Streamlit imports so the logic can be unit-tested and reused by scripts.
 """
 
+import hashlib
 import re
+from pathlib import Path
 from typing import Any
 
 from llama_index.core import PromptTemplate
@@ -14,6 +16,24 @@ from llama_index.core.schema import NodeWithScore, TextNode
 MAX_OVERVIEW_VECTOR_HITS = 2
 MAX_OVERVIEW_SAMPLE = 4
 MAX_OVERVIEW_CHUNKS = 6
+
+
+def file_signature(name: str, data: bytes) -> str:
+    """Stable identifier for an uploaded file: name + size + short content hash."""
+    file_hash = hashlib.sha256(data).hexdigest()[:16]
+    return f"{name}:{len(data)}:{file_hash}"
+
+
+def safe_slug(value: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9._-]+", "-", value).strip("-") or "model"
+
+
+def get_persist_dir(
+    *, file_sig: str, embed_model_name: str, base_dir: str = ".cache/rag_indexes"
+) -> Path:
+    """Directory used to persist the vector index for a file + embedding model pair."""
+    digest = hashlib.sha256(f"{file_sig}::{embed_model_name}".encode()).hexdigest()[:16]
+    return Path(base_dir) / f"{digest}-{safe_slug(embed_model_name)}"
 
 
 def pick_default_model_index(models: list[str], preferred: str) -> int:
