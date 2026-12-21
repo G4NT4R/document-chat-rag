@@ -46,9 +46,22 @@ This project demonstrates a practical Retrieval-Augmented Generation (RAG) workf
 
 ```text
 .
-├── app.py                          # Main Streamlit RAG app
-├── requirements.txt                # Python dependencies
+├── app.py                          # Streamlit UI and app flow
+├── src/
+│   └── rag_utils.py                # UI-independent RAG helpers (retrieval, citations, rewriting)
+├── scripts/
+│   └── evaluate_rag.py             # Retrieval + answer evaluation harness
+├── eval/
+│   └── dspy_golden.json            # Sample golden Q&A/retrieval set for docs/dspy.pdf
+├── tests/
+│   ├── test_rag_utils.py           # Fast unit tests
+│   └── test_app_smoke.py           # Optional Streamlit AppTest smoke test
+├── .github/workflows/ci.yml        # CI: ruff lint + unit tests
+├── requirements.txt                # App dependencies
+├── requirements-dev.txt            # App + test/lint dependencies
+├── pyproject.toml                  # pytest + ruff configuration
 ├── .env.example                    # Optional environment variable template
+├── .streamlit/config.toml          # Dual light/dark teal theme
 ├── .gitignore
 ├── LICENSE
 ├── README.md
@@ -118,6 +131,40 @@ $env:OLLAMA_TEMPERATURE="0.1"
 streamlit run app.py
 ```
 
+## Testing
+
+### Quick manual check
+
+1. Start Ollama and run `streamlit run app.py`.
+2. Upload `docs/dspy.pdf` (or any text-based PDF) and wait for the "Ready to chat" status.
+3. Try a specific question (e.g. *"What is DSPy and what are its core abstractions?"*), a follow-up (*"What about its limitations?"*), and an overview question (*"Summarize this document in 5 bullet points"*).
+4. Check inline `[S1]` tags match the numbered sources under the answer, then try **Regenerate**, thumbs feedback, and switching light/dark theme.
+
+### Automated tests and lint
+
+```bash
+pip install -r requirements-dev.txt
+ruff check src scripts tests app.py
+pytest -m "not integration" -q        # fast unit tests (no Ollama needed)
+pytest -m integration -q              # optional full-app Streamlit smoke test
+```
+
+### Retrieval and answer evaluation
+
+`scripts/evaluate_rag.py` scores the retrieval pipeline against `eval/dspy_golden.json` (page hit rate, keyword recall, zero-context rate). It reuses the local index cache in `.cache/rag_indexes` and needs no LLM for the default run:
+
+```bash
+python scripts/evaluate_rag.py
+python scripts/evaluate_rag.py --top-k 6 --threshold 0.35
+python scripts/evaluate_rag.py --json eval/results.json
+```
+
+Add `--generate` to also call Ollama and score answer keyword recall + inline `[S#]` citation compliance (slower on CPU):
+
+```bash
+python scripts/evaluate_rag.py --generate --model llama3.2 --json eval/results.json
+```
+
 ## How it works (RAG flow)
 
 - **Ingestion:** `SimpleDirectoryReader` loads the uploaded PDF.
@@ -147,8 +194,8 @@ streamlit run app.py
 - [ ] Multi-document indexing and document management
 - [ ] Reranker / hybrid (BM25 + vector) retrieval
 - [ ] OCR support for scanned PDFs
-- [ ] Evaluation (retrieval quality + answer faithfulness)
-- [ ] Basic tests and CI
+- [x] Evaluation harness (retrieval page-hit/keyword recall + optional answer checks)
+- [x] Unit tests, linting, and GitHub Actions CI
 
 ## Optional: Qdrant notebook demo
 
@@ -176,6 +223,8 @@ Key improvements I made:
 - Added local persistent index caching for faster reloading of the same PDF
 - Added dynamic Ollama model picker, relevance threshold, overview-aware retrieval, and conversation memory
 - Added feedback/regenerate controls and a native dual light/dark Streamlit theme
+- Extracted testable RAG logic into `src/rag_utils.py`, added unit tests, ruff linting, and GitHub Actions CI
+- Added a retrieval/answer evaluation harness with a sample golden set for `docs/dspy.pdf`
 - Rewrote documentation for clearer local setup and portfolio presentation
 
 ## Attribution
