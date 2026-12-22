@@ -1,11 +1,18 @@
 # Document Chat RAG (Local)
 
-A local **chat-with-your-PDF** app built with **Streamlit + LlamaIndex + Ollama**.  
-Upload a PDF, index it locally, and ask grounded questions with source snippets.
+[![CI](https://github.com/G4NT4R/document-chat-rag/actions/workflows/ci.yml/badge.svg)](https://github.com/G4NT4R/document-chat-rag/actions/workflows/ci.yml)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
+[![Streamlit](https://img.shields.io/badge/Streamlit-1.68%2B-FF4B4B.svg)](https://streamlit.io/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
+A local **chat-with-your-PDFs** app built with **Streamlit + LlamaIndex + Ollama**.  
+Upload one or more PDFs, index them locally, and ask grounded questions with source snippets and inline citations.
 
 This project is a customized/refactored version I prepared for my AI engineering portfolio, focused on clean local setup, practical RAG UX, and transparent answers.
 
 **Author:** Zine-eddine ([G4NT4R](https://github.com/G4NT4R))
+
+![Document Chat RAG running locally](resources/screenshot.png)
 
 ## Why this project
 
@@ -72,7 +79,7 @@ This project demonstrates a practical Retrieval-Augmented Generation (RAG) workf
 ├── LICENSE
 ├── README.md
 ├── docs/                           # Sample PDFs
-├── resources/                      # Images/assets
+├── resources/                      # Screenshot + images/assets
 ├── rag_demo.ipynb                  # RAG notebook demo
 └── main_self_hosted_vectorDB.ipynb # Qdrant-based notebook demo
 ```
