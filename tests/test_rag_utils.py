@@ -1,11 +1,15 @@
 """Unit tests for the UI-independent RAG helpers in src/rag_utils.py."""
 
+import math
 from pathlib import Path
 
-from llama_index.core.schema import NodeWithScore, TextNode
+import pytest
+from llama_index.core.schema import NodeWithScore, QueryBundle, TextNode
 
 from src.rag_utils import (
     CitationPostprocessor,
+    CrossEncoderReranker,
+    HybridRetriever,
     build_doc_stats,
     build_qa_prompt,
     build_source_payload,
@@ -15,6 +19,7 @@ from src.rag_utils import (
     is_overview_query,
     needs_history,
     pick_default_model_index,
+    reciprocal_rank_fusion,
     retrieve_grounding_nodes,
     sample_overview_nodes,
 )
@@ -56,6 +61,34 @@ class FakeLLM:
         if self.error:
             raise self.error
         return self.response
+
+
+class FakeReranker:
+    def __init__(self, scores):
+        self.scores = scores
+        self.queries = []
+
+    def postprocess_nodes(self, nodes, query_bundle=None):
+        self.queries.append(getattr(query_bundle, "query_str", None))
+        ordered = sorted(
+            nodes,
+            key=lambda n: self.scores.get(n.node.get_content(), 0.0),
+            reverse=True,
+        )
+        return [
+            NodeWithScore(node=n.node, score=self.scores.get(n.node.get_content(), 0.0))
+            for n in ordered
+        ]
+
+
+class FakeCrossEncoder:
+    def __init__(self, scores_by_pair):
+        self.scores_by_pair = scores_by_pair
+        self.calls = []
+
+    def predict(self, pairs):
+        self.calls.append(pairs)
+        return [self.scores_by_pair.get(text, 0.0) for _, text in pairs]
 
 
 def test_pick_default_model_index_exact_tag_and_fallback():
@@ -259,3 +292,123 @@ def test_build_qa_prompt_has_expected_placeholders_and_citation_rules():
     assert "{query_str}" in template
     assert "[S1" in template
     assert "I don't know based on the uploaded document." in template
+
+
+def test_reciprocal_rank_fusion_merges_and_normalizes():
+    first = [make_node(text="a", node_id="a"), make_node(text="b", node_id="b")]
+    second = [make_node(text="b", node_id="b"), make_node(text="c", node_id="c")]
+    fused = reciprocal_rank_fusion([first, second], rrf_k=60)
+
+    ids = [n.node.node_id for n in fused]
+    assert ids == ["b", "a", "c"]
+    assert fused[0].score == 1.0
+    assert fused[0].score > fused[1].score > fused[2].score
+    assert reciprocal_rank_fusion([]) == []
+
+
+def test_reciprocal_rank_fusion_can_keep_raw_scores():
+    first = [make_node(node_id="a"), make_node(node_id="b")]
+    fused = reciprocal_rank_fusion([first], rrf_k=60, normalize=False)
+    assert fused[0].score == 1 / 61
+    assert fused[1].score == 1 / 62
+
+
+def test_hybrid_retriever_fuses_vector_and_bm25_hits():
+    vector = FakeRetriever(
+        [
+            make_node(text="v", score=0.8, node_id="v"),
+            make_node(text="w", score=0.6, node_id="w"),
+        ]
+    )
+    bm25 = FakeRetriever(
+        [
+            make_node(text="w", score=1.0, node_id="w"),
+            make_node(text="x", score=0.5, node_id="x"),
+        ]
+    )
+    retriever = HybridRetriever(vector, bm25, score_threshold=0.35, top_k=3, candidate_k=10)
+
+    result = retriever.retrieve("question")
+
+    assert [n.node.node_id for n in result][0] == "w"
+    assert {n.node.node_id for n in result} == {"v", "w", "x"}
+    assert result[0].score == 1.0
+    assert vector.queries == ["question"]
+    assert bm25.queries == ["question"]
+
+
+def test_hybrid_retriever_returns_nothing_when_vector_hits_are_weak():
+    vector = FakeRetriever([make_node(text="weak", score=0.1, node_id="v")])
+    bm25 = FakeRetriever([make_node(text="exact", score=1.0, node_id="x")])
+    retriever = HybridRetriever(vector, bm25, score_threshold=0.35, top_k=3)
+
+    assert retriever.retrieve("question") == []
+    assert bm25.queries == []
+
+
+def test_hybrid_retriever_caps_candidates_at_three_times_top_k():
+    vector = FakeRetriever([make_node(node_id=f"v{i}", score=0.9) for i in range(4)])
+    bm25 = FakeRetriever([make_node(node_id=f"b{i}") for i in range(4)])
+    retriever = HybridRetriever(vector, bm25, score_threshold=0.0, top_k=2)
+
+    assert len(retriever.retrieve("question")) == 6
+
+
+def test_cross_encoder_reranker_orders_by_predicted_score():
+    reranker = CrossEncoderReranker.__new__(CrossEncoderReranker)
+    reranker.model_name = "fake"
+    reranker._model = FakeCrossEncoder({"low": 0.1, "high": 0.9, "mid": 0.5})
+    nodes = [
+        make_node(text="low", node_id="l"),
+        make_node(text="high", node_id="h"),
+        make_node(text="mid", node_id="m"),
+    ]
+
+    result = reranker.postprocess_nodes(nodes, query_bundle=QueryBundle(query_str="q"))
+
+    assert [n.node.node_id for n in result] == ["h", "m", "l"]
+    assert [n.score for n in result] == pytest.approx(
+        [1 / (1 + math.exp(-s)) for s in (0.9, 0.5, 0.1)]
+    )
+    assert reranker._model.calls == [[("q", "low"), ("q", "high"), ("q", "mid")]]
+    assert reranker.postprocess_nodes([], None) == []
+
+
+def test_retrieve_grounding_nodes_reranks_then_cuts_to_final_k():
+    retriever = FakeRetriever(
+        [
+            make_node(text="a", score=0.9, node_id="a"),
+            make_node(text="b", score=0.8, node_id="b"),
+            make_node(text="c", score=0.7, node_id="c"),
+        ]
+    )
+    reranker = FakeReranker({"a": 0.2, "b": 0.9, "c": 0.5})
+
+    selected = retrieve_grounding_nodes(
+        retriever=retriever,
+        docstore=None,
+        question="q",
+        score_threshold=0.35,
+        overview=False,
+        reranker=reranker,
+        final_k=2,
+    )
+
+    assert [n.node.node_id for n in selected] == ["b", "c"]
+    assert reranker.queries == ["q"]
+
+
+def test_retrieve_grounding_nodes_can_skip_threshold_for_prefiltered_hybrid():
+    retriever = FakeRetriever([make_node(text="fused", score=0.02, node_id="a")])
+
+    selected = retrieve_grounding_nodes(
+        retriever=retriever,
+        docstore=None,
+        question="q",
+        score_threshold=0.35,
+        overview=False,
+        apply_threshold=False,
+        final_k=5,
+    )
+
+    assert [n.node.node_id for n in selected] == ["a"]

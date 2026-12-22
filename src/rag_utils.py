@@ -4,6 +4,7 @@ Kept free of Streamlit imports so the logic can be unit-tested and reused by scr
 """
 
 import hashlib
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -11,11 +12,12 @@ from typing import Any
 from llama_index.core import PromptTemplate
 from llama_index.core.postprocessor import SimilarityPostprocessor
 from llama_index.core.postprocessor.types import BaseNodePostprocessor
-from llama_index.core.schema import NodeWithScore, TextNode
+from llama_index.core.schema import NodeWithScore, QueryBundle, TextNode
 
 MAX_OVERVIEW_VECTOR_HITS = 2
 MAX_OVERVIEW_SAMPLE = 4
 MAX_OVERVIEW_CHUNKS = 6
+DEFAULT_RERANK_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 
 
 def file_signature(name: str, data: bytes) -> str:
@@ -115,6 +117,104 @@ class CitationPostprocessor(BaseNodePostprocessor):
         return tagged
 
 
+def reciprocal_rank_fusion(
+    result_lists: list[list[NodeWithScore]], rrf_k: int = 60, normalize: bool = True
+) -> list[NodeWithScore]:
+    """Fuse several ranked result lists with Reciprocal Rank Fusion.
+
+    RRF combines rankings (not raw scores), so BM25 and cosine similarity can be
+    mixed safely. Scores are normalized to 0..1 by default for display.
+    """
+    fused_scores: dict[str, float] = {}
+    node_map: dict[str, Any] = {}
+    for results in result_lists:
+        for rank, node_with_score in enumerate(results or [], start=1):
+            key = _node_id(node_with_score.node)
+            node_map[key] = node_with_score.node
+            fused_scores[key] = fused_scores.get(key, 0.0) + 1.0 / (rrf_k + rank)
+    if not fused_scores:
+        return []
+
+    ordered = sorted(fused_scores.items(), key=lambda item: item[1], reverse=True)
+    top_score = ordered[0][1] or 1.0
+    return [
+        NodeWithScore(node=node_map[key], score=(score / top_score) if normalize else score)
+        for key, score in ordered
+    ]
+
+
+class HybridRetriever:
+    """Vector + BM25 retrieval fused with RRF.
+
+    The relevance threshold is applied to the vector hits before fusion, so a
+    question with no relevant vector match still returns nothing (keeping the
+    "couldn't find relevant information" guardrail meaningful).
+    """
+
+    def __init__(
+        self,
+        vector_retriever,
+        bm25_retriever,
+        *,
+        score_threshold: float = 0.35,
+        top_k: int = 5,
+        candidate_k: int | None = None,
+        rrf_k: int = 60,
+    ) -> None:
+        self.vector_retriever = vector_retriever
+        self.bm25_retriever = bm25_retriever
+        self.score_threshold = score_threshold
+        self.top_k = top_k
+        self.candidate_k = candidate_k or max(top_k * 3, top_k)
+        self.rrf_k = rrf_k
+
+    def retrieve(self, question: str) -> list[NodeWithScore]:
+        vector_nodes = self.vector_retriever.retrieve(question)
+        if self.score_threshold > 0:
+            vector_nodes = SimilarityPostprocessor(
+                similarity_cutoff=self.score_threshold
+            ).postprocess_nodes(vector_nodes)
+        if not vector_nodes:
+            return []
+        bm25_nodes = self.bm25_retriever.retrieve(question)
+        fused = reciprocal_rank_fusion([vector_nodes, bm25_nodes], rrf_k=self.rrf_k)
+        return fused[: self.candidate_k]
+
+
+class CrossEncoderReranker:
+    """Rerank candidate chunks with a local sentence-transformers cross-encoder."""
+
+    def __init__(self, model_name: str = DEFAULT_RERANK_MODEL) -> None:
+        from sentence_transformers import CrossEncoder
+
+        self.model_name = model_name
+        self._model = CrossEncoder(model_name)
+
+    def postprocess_nodes(
+        self, nodes: list[NodeWithScore], query_bundle: QueryBundle | None = None
+    ) -> list[NodeWithScore]:
+        nodes = list(nodes or [])
+        if not nodes:
+            return []
+        query = getattr(query_bundle, "query_str", "") or ""
+        pairs = [
+            (
+                query,
+                n.node.get_content() if hasattr(n.node, "get_content") else str(n.node),
+            )
+            for n in nodes
+        ]
+        scores = self._model.predict(pairs)
+        reranked = sorted(
+            zip(nodes, scores, strict=False), key=lambda pair: float(pair[1]), reverse=True
+        )
+        # Cross-encoders output raw logits; squash them to 0..1 for readable UI scores.
+        return [
+            NodeWithScore(node=node.node, score=1.0 / (1.0 + math.exp(-float(score))))
+            for node, score in reranked
+        ]
+
+
 SUMMARY_PATTERN = re.compile(
     r"\b(summar(?:y|ize|ise|izing)|overview|main topics?|key points?|takeaways?|"
     r"what is (?:this|the) (?:document|pdf|paper) about|what'?s (?:this|the) (?:document|pdf|paper) about|"
@@ -194,13 +294,22 @@ def retrieve_grounding_nodes(
     question: str,
     score_threshold: float,
     overview: bool,
+    apply_threshold: bool = True,
+    reranker=None,
+    final_k: int | None = None,
 ) -> list[NodeWithScore]:
-    """Retrieve top-k chunks, filter by relevance, and add document-wide context for summaries."""
+    """Retrieve top-k chunks, filter by relevance, optionally rerank, and add document-wide context for summaries."""
     retrieved = retriever.retrieve(question)
-    if score_threshold > 0:
+    if apply_threshold and score_threshold > 0:
         selected = SimilarityPostprocessor(similarity_cutoff=score_threshold).postprocess_nodes(retrieved)
     else:
         selected = list(retrieved)
+
+    if reranker is not None and selected:
+        selected = reranker.postprocess_nodes(selected, query_bundle=QueryBundle(query_str=question))
+
+    if final_k is not None:
+        selected = list(selected)[:final_k]
 
     if overview:
         seen: set[str] = set()

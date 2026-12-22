@@ -32,9 +32,13 @@ except Exception:  # pragma: no cover - compatibility fallback
 
 from llama_index.embeddings.huggingface import HuggingFaceEmbedding
 from llama_index.llms.ollama import Ollama
+from llama_index.retrievers.bm25 import BM25Retriever
 
 from src.rag_utils import (
+    DEFAULT_RERANK_MODEL,
     CitationPostprocessor,
+    CrossEncoderReranker,
+    HybridRetriever,
     build_doc_stats,
     build_qa_prompt,
     build_source_payload,
@@ -60,6 +64,9 @@ DEFAULT_SCORE_THRESHOLD = float(os.getenv("RAG_SCORE_THRESHOLD", "0.35"))
 DEFAULT_TEMPERATURE = float(os.getenv("OLLAMA_TEMPERATURE", "0.1"))
 DEFAULT_PERSIST_DIR = os.getenv("RAG_PERSIST_DIR", ".cache/rag_indexes")
 DEFAULT_PERSIST_INDEX = os.getenv("RAG_PERSIST_INDEX", "1").lower() not in {"0", "false", "no"}
+DEFAULT_RETRIEVAL_MODE = os.getenv("RAG_RETRIEVAL_MODE", "hybrid").strip().lower()
+DEFAULT_RERANK = os.getenv("RAG_RERANK", "1").lower() not in {"0", "false", "no"}
+RERANK_MODEL_NAME = os.getenv("RAG_RERANK_MODEL", DEFAULT_RERANK_MODEL)
 
 st.set_page_config(page_title=APP_TITLE, page_icon="📄", layout="wide")
 
@@ -88,6 +95,11 @@ def load_embed_model(model_name: str) -> HuggingFaceEmbedding:
     return HuggingFaceEmbedding(model_name=model_name, trust_remote_code=True)
 
 
+@st.cache_resource(show_spinner=False)
+def load_reranker(model_name: str) -> CrossEncoderReranker:
+    return CrossEncoderReranker(model_name)
+
+
 # -----------------------------
 # Helpers
 # -----------------------------
@@ -100,11 +112,15 @@ def clear_document() -> None:
     for key in (
         "retriever",
         "docstore",
+        "index",
         "llm",
         "active_file",
         "indexed_sig",
         "doc_stats",
         "index_source",
+        "retriever_sig",
+        "bm25_retriever",
+        "bm25_for_sig",
     ):
         st.session_state.pop(key, None)
     st.session_state["uploader_key"] = st.session_state.get("uploader_key", 0) + 1
@@ -222,6 +238,37 @@ def _new_message(role: str, content: str, **extra: Any) -> dict:
     return {"id": uuid.uuid4().hex, "role": role, "content": content, **extra}
 
 
+def ensure_retrievers(
+    *, index, top_k: int, retrieval_mode: str, score_threshold: float
+) -> None:
+    """Build (and cache) the vector/BM25 retrievers for the current settings."""
+    candidate_k = max(top_k * 3, top_k)
+    sig = (
+        f"{st.session_state.get('indexed_sig')}|mode={retrieval_mode}|k={top_k}|"
+        f"thr={score_threshold if retrieval_mode == 'hybrid' else 'n/a'}"
+    )
+    if st.session_state.get("retriever_sig") == sig:
+        return
+
+    vector_retriever = index.as_retriever(similarity_top_k=candidate_k)
+    if retrieval_mode == "hybrid":
+        if st.session_state.get("bm25_for_sig") != st.session_state.get("indexed_sig"):
+            st.session_state.bm25_retriever = BM25Retriever.from_defaults(
+                docstore=index.docstore, similarity_top_k=max(candidate_k, 10)
+            )
+            st.session_state.bm25_for_sig = st.session_state.get("indexed_sig")
+        st.session_state.retriever = HybridRetriever(
+            vector_retriever,
+            st.session_state.bm25_retriever,
+            score_threshold=score_threshold,
+            top_k=top_k,
+            candidate_k=candidate_k,
+        )
+    else:
+        st.session_state.retriever = vector_retriever
+    st.session_state.retriever_sig = sig
+
+
 # -----------------------------
 # Session state
 # -----------------------------
@@ -279,6 +326,24 @@ with st.sidebar:
         )
 
     top_k = st.slider("Top-K retrieved chunks", min_value=1, max_value=10, value=DEFAULT_TOP_K)
+    retrieval_mode_label = st.selectbox(
+        "Retrieval mode",
+        options=["Hybrid (BM25 + vector)", "Vector only"],
+        index=0 if DEFAULT_RETRIEVAL_MODE != "vector" else 1,
+        help=(
+            "Hybrid fuses keyword (BM25) and semantic (vector) search, which usually "
+            "finds exact terms and names better. Vector-only uses embeddings alone."
+        ),
+    )
+    retrieval_mode = "hybrid" if retrieval_mode_label.startswith("Hybrid") else "vector"
+    rerank = st.checkbox(
+        "Rerank with cross-encoder",
+        value=DEFAULT_RERANK,
+        help=(
+            "Reranks the top candidates with a local cross-encoder model "
+            f"(`{RERANK_MODEL_NAME}`) for better ordering. The model downloads once."
+        ),
+    )
     score_threshold = st.slider(
         "Relevance threshold",
         min_value=0.0,
@@ -392,7 +457,9 @@ with st.sidebar:
                 )
                 Settings.llm = llm
 
+                st.session_state.index = index
                 st.session_state.retriever = index.as_retriever(similarity_top_k=top_k)
+                st.session_state.retriever_sig = None
                 st.session_state.docstore = index.docstore
                 st.session_state.llm = llm
                 st.session_state.active_file = uploaded_file.name
@@ -407,6 +474,14 @@ with st.sidebar:
                 st.stop()
 
         display_pdf(uploaded_file)
+
+    if st.session_state.get("index") is not None:
+        ensure_retrievers(
+            index=st.session_state.index,
+            top_k=top_k,
+            retrieval_mode=retrieval_mode,
+            score_threshold=score_threshold,
+        )
 
 
 # -----------------------------
@@ -511,12 +586,23 @@ if prompt:
                 search_query = condense_question(prompt, history_before, llm)
 
             overview = is_overview_query(search_query)
+            reranker = None
+            if rerank and not overview:
+                try:
+                    reranker = load_reranker(RERANK_MODEL_NAME)
+                except Exception as rerank_error:
+                    st.warning(
+                        f"Reranker unavailable ({rerank_error}); using retrieval order instead."
+                    )
             selected_nodes = retrieve_grounding_nodes(
                 retriever=st.session_state.retriever,
                 docstore=st.session_state.get("docstore"),
                 question=search_query,
                 score_threshold=score_threshold,
                 overview=overview,
+                apply_threshold=retrieval_mode != "hybrid",
+                reranker=reranker,
+                final_k=None if overview else top_k,
             )
 
             if not selected_nodes:
