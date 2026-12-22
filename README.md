@@ -26,8 +26,9 @@ This project demonstrates a practical Retrieval-Augmented Generation (RAG) workf
 - **Inline citations** (`[S1]`, `[S2]`, ...) mapped to numbered source snippets with page labels
 - **Overview-aware retrieval** — summary questions pull evenly sampled chunks across the whole document
 - **Conversation memory** — short follow-up questions are rewritten using recent chat turns
+- **Hybrid retrieval (BM25 + vector)** fused with Reciprocal Rank Fusion, with an optional local **cross-encoder reranker** (`ms-marco-MiniLM-L-6-v2`)
 - **Relevance threshold + Top-K controls** to tune grounding strictness
-- **Configurable RAG settings** in the UI (model, top-k, relevance threshold, temperature)
+- **Configurable RAG settings** in the UI (model, top-k, retrieval mode, reranker, relevance threshold, temperature)
 - **Ollama connection status check** in the sidebar
 - **Persistent local index cache** (reuses a saved index for the same PDF + embedding model)
 - **Session caching** to avoid rebuilding/reloading unnecessarily during a session
@@ -115,7 +116,10 @@ The app supports these environment variables:
 - `OLLAMA_TEMPERATURE` (default: `0.1`)
 - `EMBED_MODEL` (default: `BAAI/bge-large-en-v1.5`)
 - `RAG_TOP_K` (default: `5`)
-- `RAG_SCORE_THRESHOLD` (default: `0.35`, minimum similarity score for retrieved chunks)
+- `RAG_SCORE_THRESHOLD` (default: `0.35`, minimum similarity score for retrieved chunks; in hybrid mode it gates the vector stage)
+- `RAG_RETRIEVAL_MODE` (default: `hybrid`, options: `hybrid` or `vector`)
+- `RAG_RERANK` (default: `1`, cross-encoder reranking of top candidates; set to `0` to disable)
+- `RAG_RERANK_MODEL` (default: `cross-encoder/ms-marco-MiniLM-L-6-v2`)
 - `RAG_PERSIST_INDEX` (default: `1`, set to `0` to disable disk persistence)
 - `RAG_PERSIST_DIR` (default: `.cache/rag_indexes`)
 
@@ -156,6 +160,8 @@ pytest -m integration -q              # optional full-app Streamlit smoke test
 ```bash
 python scripts/evaluate_rag.py
 python scripts/evaluate_rag.py --top-k 6 --threshold 0.35
+python scripts/evaluate_rag.py --retrieval-mode vector
+python scripts/evaluate_rag.py --retrieval-mode hybrid --rerank
 python scripts/evaluate_rag.py --json eval/results.json
 ```
 
@@ -165,13 +171,25 @@ Add `--generate` to also call Ollama and score answer keyword recall + inline `[
 python scripts/evaluate_rag.py --generate --model llama3.2 --json eval/results.json
 ```
 
+### Retrieval evaluation results
+
+Sample run on `docs/dspy.pdf` (9 questions, `top_k=5`, threshold `0.35`):
+
+| Retrieval | Page hit rate | Keyword recall | Zero-context | Mean retrieval |
+|---|---|---|---|---|
+| Vector only | 100% (8/8) | 96.3% | 0% | ~268 ms |
+| Hybrid (BM25 + vector) | 100% (8/8) | 96.3% | 0% | ~284 ms |
+| Hybrid + cross-encoder rerank | 100% (8/8) | 96.3% | 0% | ~1.56 s |
+
+The sample set is small and dense retrieval is already strong on this paper, so the hybrid numbers match it here. Hybrid retrieval mainly helps on larger documents with exact names, codes, or numbers, and the reranker improves ordering of near-tied chunks.
+
 ## How it works (RAG flow)
 
 - **Ingestion:** `SimpleDirectoryReader` loads the uploaded PDF.
 - **Indexing:** `VectorStoreIndex` builds an index from document chunks.
 - **Persistence (local):** the index is saved to disk (by file signature + embedding model) so the same PDF can be reused faster next time.
 - **Query rewriting:** short follow-up questions are condensed into standalone queries using recent chat history.
-- **Retrieval:** top-k similar chunks are selected and low-scoring chunks are filtered by the relevance threshold. Summary/overview questions also receive evenly sampled chunks across the document.
+- **Retrieval:** vector top-k chunks above the relevance threshold are fused with BM25 keyword hits (Reciprocal Rank Fusion) and optionally reranked by a local cross-encoder. Summary/overview questions also receive evenly sampled chunks across the document.
 - **Grounding:** each context block is tagged (`[S1 | file.pdf, page 4]`) so the prompt can enforce inline citations.
 - **Generation:** Ollama LLM answers using a prompt constrained to retrieved context.
 - **Transparency:** the UI displays numbered source snippets (and page labels when available) matching the inline tags.
@@ -182,6 +200,7 @@ python scripts/evaluate_rag.py --generate --model llama3.2 --json eval/results.j
 - A local on-disk index cache is enabled by default for faster reloads, but this is still a lightweight demo (not a multi-user DB setup).
 - Scanned PDFs/image-only PDFs may not extract text well (no OCR in this version).
 - Answer quality depends on the local model, chunking, and retrieval settings.
+- When cross-encoder reranking is on, source scores shown in the UI are sigmoid-normalized reranker relevance (0–1), not cosine similarity; reranking adds ~1–2 s per question on CPU.
 - This is a learning/portfolio project, not production-hardened.
 
 ## Recommended next improvements (roadmap)
@@ -192,7 +211,7 @@ python scripts/evaluate_rag.py --generate --model llama3.2 --json eval/results.j
 - [x] Overview-aware retrieval and follow-up question rewriting
 - [x] Feedback + regenerate controls and dual light/dark theme
 - [ ] Multi-document indexing and document management
-- [ ] Reranker / hybrid (BM25 + vector) retrieval
+- [x] Reranker / hybrid (BM25 + vector) retrieval
 - [ ] OCR support for scanned PDFs
 - [x] Evaluation harness (retrieval page-hit/keyword recall + optional answer checks)
 - [x] Unit tests, linting, and GitHub Actions CI
