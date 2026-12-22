@@ -11,16 +11,16 @@ This project is a customized/refactored version I prepared for my AI engineering
 
 This project demonstrates a practical Retrieval-Augmented Generation (RAG) workflow:
 
-1. Load and chunk a PDF document
+1. Load and chunk one or more PDF documents
 2. Create embeddings locally (`BAAI/bge-large-en-v1.5`)
-3. Retrieve the most relevant chunks for a user question
+3. Retrieve the most relevant chunks for a user question across all uploaded PDFs
 4. Generate a grounded answer with a local LLM via Ollama
-5. Show source snippets used for the answer
+5. Show source snippets (with file name + page) used for the answer
 
 ## Features
 
 - **Local LLM inference** via Ollama (no cloud API key required)
-- **PDF upload + chat UI** in Streamlit with a light/dark theme toggle
+- **Multi-PDF upload + chat UI** in Streamlit with a light/dark theme toggle — each PDF gets its own cached index, and results are fused across all active documents (sources show file name + page)
 - **Dynamic Ollama model picker** populated from your locally pulled models
 - **Streaming responses** for better UX
 - **Inline citations** (`[S1]`, `[S2]`, ...) mapped to numbered source snippets with page labels
@@ -140,7 +140,7 @@ streamlit run app.py
 ### Quick manual check
 
 1. Start Ollama and run `streamlit run app.py`.
-2. Upload `docs/dspy.pdf` (or any text-based PDF) and wait for the "Ready to chat" status.
+2. Upload `docs/dspy.pdf` (and optionally a second PDF) and wait for the "Ready to chat" status. Sources should show the file name next to each page.
 3. Try a specific question (e.g. *"What is DSPy and what are its core abstractions?"*), a follow-up (*"What about its limitations?"*), and an overview question (*"Summarize this document in 5 bullet points"*).
 4. Check inline `[S1]` tags match the numbered sources under the answer, then try **Regenerate**, thumbs feedback, and switching light/dark theme.
 
@@ -185,18 +185,18 @@ The sample set is small and dense retrieval is already strong on this paper, so 
 
 ## How it works (RAG flow)
 
-- **Ingestion:** `SimpleDirectoryReader` loads the uploaded PDF.
-- **Indexing:** `VectorStoreIndex` builds an index from document chunks.
-- **Persistence (local):** the index is saved to disk (by file signature + embedding model) so the same PDF can be reused faster next time.
+- **Ingestion:** `SimpleDirectoryReader` loads each uploaded PDF (upload several at once, or add more later).
+- **Indexing:** every PDF gets its own `VectorStoreIndex` built from its chunks.
+- **Persistence (local):** each index is saved to disk (by file signature + embedding model) so the same PDF can be reused faster next time.
 - **Query rewriting:** short follow-up questions are condensed into standalone queries using recent chat history.
-- **Retrieval:** vector top-k chunks above the relevance threshold are fused with BM25 keyword hits (Reciprocal Rank Fusion) and optionally reranked by a local cross-encoder. Summary/overview questions also receive evenly sampled chunks across the document.
+- **Retrieval:** per-file vector top-k chunks above the relevance threshold are fused with BM25 keyword hits (Reciprocal Rank Fusion), then all files are merged with RRF and optionally reranked by a local cross-encoder. Summary/overview questions also receive evenly sampled chunks from each document.
 - **Grounding:** each context block is tagged (`[S1 | file.pdf, page 4]`) so the prompt can enforce inline citations.
 - **Generation:** Ollama LLM answers using a prompt constrained to retrieved context.
 - **Transparency:** the UI displays numbered source snippets (and page labels when available) matching the inline tags.
 
 ## Notes and limitations
 
-- The app is designed for **one active PDF at a time** (single-document chat workflow).
+- Multiple PDFs can be active at once. Removing a file from the uploader drops it from the active set immediately; its cached index stays on disk for next time.
 - A local on-disk index cache is enabled by default for faster reloads, but this is still a lightweight demo (not a multi-user DB setup).
 - Scanned PDFs/image-only PDFs may not extract text well (no OCR in this version).
 - Answer quality depends on the local model, chunking, and retrieval settings.
@@ -210,7 +210,7 @@ The sample set is small and dense retrieval is already strong on this paper, so 
 - [x] Inline citations (`[S1]`) mapped to numbered source snippets
 - [x] Overview-aware retrieval and follow-up question rewriting
 - [x] Feedback + regenerate controls and dual light/dark theme
-- [ ] Multi-document indexing and document management
+- [x] Multi-document indexing and document management
 - [x] Reranker / hybrid (BM25 + vector) retrieval
 - [ ] OCR support for scanned PDFs
 - [x] Evaluation harness (retrieval page-hit/keyword recall + optional answer checks)
@@ -241,6 +241,8 @@ Key improvements I made:
 - Added grounded-answer transparency (inline citations, numbered source snippets, page labels)
 - Added local persistent index caching for faster reloading of the same PDF
 - Added dynamic Ollama model picker, relevance threshold, overview-aware retrieval, and conversation memory
+- Added multi-PDF support: per-file cached indexes, cross-document retrieval fusion, and per-file/page citations
+- Added hybrid BM25 + vector retrieval with RRF fusion and cross-encoder reranking
 - Added feedback/regenerate controls and a native dual light/dark Streamlit theme
 - Extracted testable RAG logic into `src/rag_utils.py`, added unit tests, ruff linting, and GitHub Actions CI
 - Added a retrieval/answer evaluation harness with a sample golden set for `docs/dspy.pdf`

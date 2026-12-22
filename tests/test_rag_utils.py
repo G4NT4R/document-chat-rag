@@ -10,6 +10,8 @@ from src.rag_utils import (
     CitationPostprocessor,
     CrossEncoderReranker,
     HybridRetriever,
+    MultiFileRetriever,
+    ThresholdRetriever,
     build_doc_stats,
     build_qa_prompt,
     build_source_payload,
@@ -412,3 +414,61 @@ def test_retrieve_grounding_nodes_can_skip_threshold_for_prefiltered_hybrid():
     )
 
     assert [n.node.node_id for n in selected] == ["a"]
+
+
+class FlakyRetriever:
+    def retrieve(self, question):
+        raise RuntimeError("retriever failed")
+
+
+def test_threshold_retriever_filters_low_scores_and_zero_disables_filter():
+    base = FakeRetriever(
+        [make_node(score=0.8, node_id="a"), make_node(score=0.2, node_id="b")]
+    )
+
+    assert [n.node.node_id for n in ThresholdRetriever(base, score_threshold=0.35).retrieve("q")] == ["a"]
+    assert len(ThresholdRetriever(base, score_threshold=0.0).retrieve("q")) == 2
+
+
+def test_multi_file_retriever_fuses_hits_and_skips_failures():
+    first = FakeRetriever([make_node(text="first", score=0.9, node_id="a")])
+    second = FakeRetriever(
+        [
+            make_node(text="shared", score=0.8, node_id="s1"),
+            make_node(text="second", score=0.7, node_id="b"),
+        ]
+    )
+    third = FakeRetriever([make_node(text="shared too", score=0.8, node_id="s2")])
+    retriever = MultiFileRetriever([first, FlakyRetriever(), second, third, FakeRetriever([])])
+
+    hits = retriever.retrieve("question")
+
+    assert {n.node.node_id for n in hits} == {"a", "b", "s1", "s2"}
+    assert hits[0].score == 1.0
+    assert all(0 < n.score <= 1.0 for n in hits)
+    assert MultiFileRetriever([]).retrieve("q") == []
+
+
+def test_retrieve_grounding_nodes_overview_samples_each_docstore():
+    store_a = FakeDocstore(
+        [make_node(text=f"a{p}", page=p, node_id=f"a{p}", file_name="a.pdf") for p in range(1, 11)]
+    )
+    store_b = FakeDocstore(
+        [make_node(text=f"b{p}", page=p, node_id=f"b{p}", file_name="b.pdf") for p in range(1, 11)]
+    )
+    vector_nodes = [make_node(text="hit", page=3, score=0.9, node_id="va", file_name="a.pdf")]
+
+    selected = retrieve_grounding_nodes(
+        retriever=FakeRetriever(vector_nodes),
+        docstore=[store_a, store_b],
+        question="Summarize both documents",
+        score_threshold=0.35,
+        overview=True,
+    )
+
+    ids = [n.node.node_id for n in selected]
+    assert len(ids) == 5
+    assert len(ids) == len(set(ids))
+    assert "va" in ids
+    assert "a1" in ids and "a10" in ids
+    assert "b1" in ids and "b10" in ids

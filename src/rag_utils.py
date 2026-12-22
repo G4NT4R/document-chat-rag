@@ -15,6 +15,7 @@ from llama_index.core.postprocessor.types import BaseNodePostprocessor
 from llama_index.core.schema import NodeWithScore, QueryBundle, TextNode
 
 MAX_OVERVIEW_VECTOR_HITS = 2
+# Keep these in sync with the overview cap in retrieve_grounding_nodes.
 MAX_OVERVIEW_SAMPLE = 4
 MAX_OVERVIEW_CHUNKS = 6
 DEFAULT_RERANK_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
@@ -141,6 +142,40 @@ def reciprocal_rank_fusion(
         NodeWithScore(node=node_map[key], score=(score / top_score) if normalize else score)
         for key, score in ordered
     ]
+
+
+class ThresholdRetriever:
+    """Wrap a retriever and drop hits below a similarity score threshold."""
+
+    def __init__(self, retriever, *, score_threshold: float = 0.35) -> None:
+        self.retriever = retriever
+        self.score_threshold = score_threshold
+
+    def retrieve(self, question: str) -> list[NodeWithScore]:
+        nodes = self.retriever.retrieve(question)
+        if self.score_threshold > 0:
+            nodes = SimilarityPostprocessor(
+                similarity_cutoff=self.score_threshold
+            ).postprocess_nodes(nodes)
+        return list(nodes)
+
+
+class MultiFileRetriever:
+    """Query one retriever per uploaded document and fuse all hits with RRF."""
+
+    def __init__(self, retrievers: list) -> None:
+        self.retrievers = list(retrievers)
+
+    def retrieve(self, question: str) -> list[NodeWithScore]:
+        result_lists: list[list[NodeWithScore]] = []
+        for retriever in self.retrievers:
+            try:
+                hits = retriever.retrieve(question)
+            except Exception:
+                continue
+            if hits:
+                result_lists.append(list(hits))
+        return reciprocal_rank_fusion(result_lists)
 
 
 class HybridRetriever:
@@ -312,13 +347,23 @@ def retrieve_grounding_nodes(
         selected = list(selected)[:final_k]
 
     if overview:
+        docstores = (
+            [store for store in docstore if store is not None]
+            if isinstance(docstore, (list, tuple))
+            else ([docstore] if docstore is not None else [])
+        )
+        # Split the document-wide sample across uploaded files so the prompt
+        # stays inside one context window on local CPU models.
+        per_store = max(1, MAX_OVERVIEW_SAMPLE // max(1, len(docstores))) if docstores else 0
+        sampled: list[NodeWithScore] = []
+        for store in docstores:
+            sampled.extend(sample_overview_nodes(store, max_chunks=per_store))
+
         seen: set[str] = set()
         combined: list[NodeWithScore] = []
         # Keep the best few vector hits plus a small document-wide sample so the
         # prompt stays inside one context window on local CPU models.
-        for node in list(selected)[:MAX_OVERVIEW_VECTOR_HITS] + sample_overview_nodes(
-            docstore, max_chunks=MAX_OVERVIEW_SAMPLE
-        ):
+        for node in list(selected)[:MAX_OVERVIEW_VECTOR_HITS] + sampled:
             key = _node_id(node.node)
             if key not in seen:
                 combined.append(node)
