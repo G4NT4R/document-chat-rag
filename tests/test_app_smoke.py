@@ -20,5 +20,5 @@ def test_app_initial_screen_renders_without_exceptions():
     assert any("Chat with your PDF" in title.value for title in at.title)
     assert len(at.chat_input) == 1
     assert len(at.file_uploader) == 1
-    assert len(at.selectbox) == 1
+    assert len(at.selectbox) >= 2  # Ollama model + retrieval mode
     assert len(at.slider) >= 2
