@@ -21,6 +21,7 @@ This project demonstrates a practical Retrieval-Augmented Generation (RAG) workf
 
 - **Local LLM inference** via Ollama (no cloud API key required)
 - **Multi-PDF upload + chat UI** in Streamlit with a light/dark theme toggle — each PDF gets its own cached index, and results are fused across all active documents (sources show file name + page)
+- **OCR fallback for scanned PDFs** — pages with little extractable text are rendered locally and read with RapidOCR (`rapidocr-onnxruntime` + `pypdfium2`), no cloud service needed
 - **Dynamic Ollama model picker** populated from your locally pulled models
 - **Streaming responses** for better UX
 - **Inline citations** (`[S1]`, `[S2]`, ...) mapped to numbered source snippets with page labels
@@ -42,6 +43,8 @@ This project demonstrates a practical Retrieval-Augmented Generation (RAG) workf
 - LlamaIndex
 - Ollama
 - Hugging Face embeddings (`BAAI/bge-large-en-v1.5`)
+- Cross-encoder reranking (`cross-encoder/ms-marco-MiniLM-L-6-v2`) and BM25 (`rank_bm25`)
+- Local OCR for scanned pages (RapidOCR via ONNX Runtime + `pypdfium2`)
 
 ## Project structure
 
@@ -49,13 +52,15 @@ This project demonstrates a practical Retrieval-Augmented Generation (RAG) workf
 .
 ├── app.py                          # Streamlit UI and app flow
 ├── src/
-│   └── rag_utils.py                # UI-independent RAG helpers (retrieval, citations, rewriting)
+│   ├── rag_utils.py                # UI-independent RAG helpers (retrieval, citations, rewriting)
+│   └── pdf_loader.py               # PDF page extraction + OCR fallback for scanned pages
 ├── scripts/
 │   └── evaluate_rag.py             # Retrieval + answer evaluation harness
 ├── eval/
 │   └── dspy_golden.json            # Sample golden Q&A/retrieval set for docs/dspy.pdf
 ├── tests/
 │   ├── test_rag_utils.py           # Fast unit tests
+│   ├── test_pdf_loader.py          # PDF text extraction + OCR fallback tests
 │   └── test_app_smoke.py           # Optional Streamlit AppTest smoke test
 ├── .github/workflows/ci.yml        # CI: ruff lint + unit tests
 ├── requirements.txt                # App dependencies
@@ -143,6 +148,7 @@ streamlit run app.py
 2. Upload `docs/dspy.pdf` (and optionally a second PDF) and wait for the "Ready to chat" status. Sources should show the file name next to each page.
 3. Try a specific question (e.g. *"What is DSPy and what are its core abstractions?"*), a follow-up (*"What about its limitations?"*), and an overview question (*"Summarize this document in 5 bullet points"*).
 4. Check inline `[S1]` tags match the numbered sources under the answer, then try **Regenerate**, thumbs feedback, and switching light/dark theme.
+5. Optional OCR check: upload a scanned/image-only PDF — the sidebar caption should say `Scanned-PDF OCR: available` and the page is OCR'd automatically during indexing.
 
 ### Automated tests and lint
 
@@ -185,7 +191,7 @@ The sample set is small and dense retrieval is already strong on this paper, so 
 
 ## How it works (RAG flow)
 
-- **Ingestion:** `SimpleDirectoryReader` loads each uploaded PDF (upload several at once, or add more later).
+- **Ingestion:** each uploaded PDF is read page-by-page with `pypdf` (upload several at once, or add more later). Pages with almost no text are rendered with `pypdfium2` and OCR'd locally with RapidOCR, then indexed like normal pages.
 - **Indexing:** every PDF gets its own `VectorStoreIndex` built from its chunks.
 - **Persistence (local):** each index is saved to disk (by file signature + embedding model) so the same PDF can be reused faster next time.
 - **Query rewriting:** short follow-up questions are condensed into standalone queries using recent chat history.
@@ -198,7 +204,7 @@ The sample set is small and dense retrieval is already strong on this paper, so 
 
 - Multiple PDFs can be active at once. Removing a file from the uploader drops it from the active set immediately; its cached index stays on disk for next time.
 - A local on-disk index cache is enabled by default for faster reloads, but this is still a lightweight demo (not a multi-user DB setup).
-- Scanned PDFs/image-only PDFs may not extract text well (no OCR in this version).
+- Scanned PDFs work through local OCR, but OCR is slower on CPU (several seconds per scanned page) and the first scanned upload may download the small OCR models. OCR accuracy depends on scan quality.
 - Answer quality depends on the local model, chunking, and retrieval settings.
 - When cross-encoder reranking is on, source scores shown in the UI are sigmoid-normalized reranker relevance (0–1), not cosine similarity; reranking adds ~1–2 s per question on CPU.
 - This is a learning/portfolio project, not production-hardened.
@@ -212,7 +218,7 @@ The sample set is small and dense retrieval is already strong on this paper, so 
 - [x] Feedback + regenerate controls and dual light/dark theme
 - [x] Multi-document indexing and document management
 - [x] Reranker / hybrid (BM25 + vector) retrieval
-- [ ] OCR support for scanned PDFs
+- [x] OCR support for scanned PDFs
 - [x] Evaluation harness (retrieval page-hit/keyword recall + optional answer checks)
 - [x] Unit tests, linting, and GitHub Actions CI
 
@@ -243,6 +249,7 @@ Key improvements I made:
 - Added dynamic Ollama model picker, relevance threshold, overview-aware retrieval, and conversation memory
 - Added multi-PDF support: per-file cached indexes, cross-document retrieval fusion, and per-file/page citations
 - Added hybrid BM25 + vector retrieval with RRF fusion and cross-encoder reranking
+- Added local OCR fallback (`pypdfium2` + RapidOCR) so scanned/image-only PDFs can be indexed too
 - Added feedback/regenerate controls and a native dual light/dark Streamlit theme
 - Extracted testable RAG logic into `src/rag_utils.py`, added unit tests, ruff linting, and GitHub Actions CI
 - Added a retrieval/answer evaluation harness with a sample golden set for `docs/dspy.pdf`
