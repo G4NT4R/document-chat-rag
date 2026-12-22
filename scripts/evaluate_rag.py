@@ -16,7 +16,6 @@ import json
 import os
 import re
 import sys
-import tempfile
 import time
 from pathlib import Path
 
@@ -26,7 +25,6 @@ if str(ROOT) not in sys.path:
 
 from llama_index.core import (  # noqa: E402
     Settings,
-    SimpleDirectoryReader,
     StorageContext,
     VectorStoreIndex,
     get_response_synthesizer,
@@ -36,6 +34,7 @@ from llama_index.embeddings.huggingface import HuggingFaceEmbedding  # noqa: E40
 from llama_index.llms.ollama import Ollama  # noqa: E402
 from llama_index.retrievers.bm25 import BM25Retriever  # noqa: E402
 
+from src.pdf_loader import load_pdf_documents  # noqa: E402
 from src.rag_utils import (  # noqa: E402
     DEFAULT_RERANK_MODEL,
     CitationPostprocessor,
@@ -126,12 +125,7 @@ def load_or_build_index(
             index = load_index_from_storage(storage_context)
         return index, "disk cache"
 
-    with tempfile.TemporaryDirectory() as temp_dir:
-        temp_pdf = Path(temp_dir) / pdf_path.name
-        temp_pdf.write_bytes(data)
-        loader = SimpleDirectoryReader(input_dir=temp_dir, required_exts=[".pdf"], recursive=False)
-        docs = loader.load_data()
-
+    docs = load_pdf_documents(pdf_path)
     index = VectorStoreIndex.from_documents(docs, show_progress=False)
     if persist:
         persist_path.mkdir(parents=True, exist_ok=True)

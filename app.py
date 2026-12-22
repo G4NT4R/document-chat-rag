@@ -24,16 +24,11 @@ from llama_index.core import (
     get_response_synthesizer,
     load_index_from_storage,
 )
-
-try:
-    from llama_index.core import SimpleDirectoryReader
-except Exception:  # pragma: no cover - compatibility fallback
-    from llama_index.readers.file import SimpleDirectoryReader  # type: ignore
-
 from llama_index.embeddings.huggingface import HuggingFaceEmbedding
 from llama_index.llms.ollama import Ollama
 from llama_index.retrievers.bm25 import BM25Retriever
 
+from src.pdf_loader import load_pdf_documents, ocr_available
 from src.rag_utils import (
     DEFAULT_RERANK_MODEL,
     CitationPostprocessor,
@@ -389,6 +384,7 @@ with st.sidebar:
     st.caption(f"Embedding model: `{DEFAULT_EMBED_MODEL}`")
     st.caption(f"Ollama URL: `{DEFAULT_OLLAMA_BASE_URL}`")
     st.caption(f"Persistent index: {'on' if DEFAULT_PERSIST_INDEX else 'off'}")
+    st.caption(f"Scanned-PDF OCR: {'available' if ocr_available() else 'not installed'}")
 
     ollama_ok, ollama_msg = check_ollama_status(DEFAULT_OLLAMA_BASE_URL)
     if ollama_ok:
@@ -450,15 +446,16 @@ with st.sidebar:
                             with open(file_path, "wb") as f:
                                 f.write(file_bytes)
 
-                            with st.spinner(f"Reading {uploaded_file.name}..."):
-                                loader = SimpleDirectoryReader(
-                                    input_dir=temp_dir, required_exts=[".pdf"], recursive=False
+                            with st.spinner(
+                                f"Reading {uploaded_file.name} (OCR runs automatically on scanned pages)..."
+                            ):
+                                docs = load_pdf_documents(
+                                    file_path, file_name=uploaded_file.name
                                 )
-                                docs = loader.load_data()
                         if not docs:
                             st.error(
                                 f"Could not read any content from {uploaded_file.name}. "
-                                "If it is a scanned PDF, OCR is not supported in this demo."
+                                "If it is a scanned PDF, make sure OCR dependencies are installed."
                             )
                             continue
                         docs_cache[file_sig] = docs
