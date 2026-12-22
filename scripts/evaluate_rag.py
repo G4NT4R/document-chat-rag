@@ -34,9 +34,13 @@ from llama_index.core import (  # noqa: E402
 )
 from llama_index.embeddings.huggingface import HuggingFaceEmbedding  # noqa: E402
 from llama_index.llms.ollama import Ollama  # noqa: E402
+from llama_index.retrievers.bm25 import BM25Retriever  # noqa: E402
 
 from src.rag_utils import (  # noqa: E402
+    DEFAULT_RERANK_MODEL,
     CitationPostprocessor,
+    CrossEncoderReranker,
+    HybridRetriever,
     build_qa_prompt,
     file_signature,
     get_persist_dir,
@@ -61,6 +65,22 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--embed-model",
         default=os.getenv("EMBED_MODEL", "BAAI/bge-large-en-v1.5"),
+    )
+    parser.add_argument(
+        "--retrieval-mode",
+        choices=["vector", "hybrid"],
+        default=os.getenv("RAG_RETRIEVAL_MODE", "hybrid").strip().lower(),
+        help="Vector-only retrieval or hybrid BM25 + vector fusion.",
+    )
+    parser.add_argument(
+        "--rerank",
+        action="store_true",
+        help="Rerank candidates with a local cross-encoder (downloads the model once).",
+    )
+    parser.add_argument(
+        "--rerank-model",
+        default=os.getenv("RAG_RERANK_MODEL", DEFAULT_RERANK_MODEL),
+        help="Sentence-transformers cross-encoder used for reranking.",
     )
     parser.add_argument(
         "--persist-dir",
@@ -142,7 +162,23 @@ def main() -> int:
     index, index_source = load_or_build_index(
         args.pdf, args.embed_model, args.persist_dir, persist=not args.no_persist
     )
-    retriever = index.as_retriever(similarity_top_k=args.top_k)
+    candidate_k = max(args.top_k * 3, args.top_k)
+    vector_retriever = index.as_retriever(similarity_top_k=candidate_k)
+    if args.retrieval_mode == "hybrid":
+        bm25_retriever = BM25Retriever.from_defaults(
+            docstore=index.docstore, similarity_top_k=max(candidate_k, 10)
+        )
+        retriever = HybridRetriever(
+            vector_retriever,
+            bm25_retriever,
+            score_threshold=args.threshold,
+            top_k=args.top_k,
+            candidate_k=candidate_k,
+        )
+    else:
+        retriever = vector_retriever
+
+    reranker = CrossEncoderReranker(args.rerank_model) if args.rerank else None
 
     llm = None
     if args.generate:
@@ -155,8 +191,11 @@ def main() -> int:
 
     print(
         f"PDF: {args.pdf.name} | index: {index_source} | chunks: {len(index.docstore.docs)} | "
-        f"top_k={args.top_k} threshold={args.threshold} overview_aware=on"
+        f"top_k={args.top_k} threshold={args.threshold} mode={args.retrieval_mode} "
+        f"rerank={'on' if args.rerank else 'off'} overview_aware=on"
     )
+    if args.rerank:
+        print(f"Rerank model: {args.rerank_model}")
     if args.generate:
         print(f"Generation enabled with Ollama model '{args.model}' at {args.base_url}")
     print()
@@ -184,6 +223,9 @@ def main() -> int:
             question=question,
             score_threshold=args.threshold,
             overview=overview,
+            apply_threshold=args.retrieval_mode != "hybrid",
+            reranker=reranker if not overview else None,
+            final_k=None if overview else args.top_k,
         )
         retrieval_ms = (time.perf_counter() - t0) * 1000
 
@@ -298,6 +340,9 @@ def main() -> int:
                 "embed_model": args.embed_model,
                 "top_k": args.top_k,
                 "score_threshold": args.threshold,
+                "retrieval_mode": args.retrieval_mode,
+                "rerank": args.rerank,
+                "rerank_model": args.rerank_model if args.rerank else None,
                 "generate": args.generate,
                 "model": args.model if args.generate else None,
             },
