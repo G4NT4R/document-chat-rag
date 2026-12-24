@@ -40,6 +40,7 @@ This project demonstrates a practical Retrieval-Augmented Generation (RAG) workf
 - **Ollama connection status check** in the sidebar
 - **Persistent local index cache** (reuses a saved index for the same PDF + embedding model)
 - **Session caching** to avoid rebuilding/reloading unnecessarily during a session
+- **Speed optimizations for CPU** — capped Ollama context window (`num_ctx=4096` instead of the model's 131k max), token cap per answer, keep-alive, and an in-session LRU **answer cache** (repeat questions return instantly; Regenerate bypasses it)
 - **Feedback (thumbs up/down) and Regenerate** on answers
 - **Quick-start prompt chips** and basic document stats (pages/chunks)
 
@@ -126,8 +127,14 @@ The app supports these environment variables:
 - `OLLAMA_BASE_URL` (default: `http://localhost:11434`)
 - `OLLAMA_REQUEST_TIMEOUT` (default: `300`, useful for slower CPU-only machines)
 - `OLLAMA_TEMPERATURE` (default: `0.1`)
+- `OLLAMA_NUM_CTX` (default: `4096`, context window sent to Ollama; keep it small on CPU for fast prompt evaluation)
+- `OLLAMA_MAX_TOKENS` (default: `512`, max tokens per answer; `0` uses the model default)
+- `OLLAMA_KEEP_ALIVE` (default: `30m`, how long Ollama keeps the model loaded between questions)
+- `OLLAMA_NUM_THREAD` (default: `0` = Ollama auto; try your logical core count, e.g. `12`, for faster CPU prompt evaluation)
+- `RAG_CHUNK_SIZE` (default: `512` tokens; smaller chunks let top-k context fit a 4096-token window in one LLM call)
+- `RAG_CHUNK_OVERLAP` (default: `64` tokens)
 - `EMBED_MODEL` (default: `BAAI/bge-large-en-v1.5`)
-- `RAG_TOP_K` (default: `5`)
+- `RAG_TOP_K` (default: `6`)
 - `RAG_SCORE_THRESHOLD` (default: `0.35`, minimum similarity score for retrieved chunks; in hybrid mode it gates the vector stage)
 - `RAG_RETRIEVAL_MODE` (default: `hybrid`, options: `hybrid` or `vector`)
 - `RAG_RERANK` (default: `1`, cross-encoder reranking of top candidates; set to `0` to disable)
@@ -141,7 +148,7 @@ Example (PowerShell):
 
 ```powershell
 $env:OLLAMA_MODEL="llama3.2"
-$env:RAG_TOP_K="5"
+$env:RAG_TOP_K="6"
 $env:RAG_SCORE_THRESHOLD="0.35"
 $env:OLLAMA_TEMPERATURE="0.1"
 streamlit run app.py
@@ -172,7 +179,7 @@ pytest -m integration -q              # optional full-app Streamlit smoke test
 
 ```bash
 python scripts/evaluate_rag.py
-python scripts/evaluate_rag.py --top-k 6 --threshold 0.35
+python scripts/evaluate_rag.py --top-k 6 --threshold 0.35  # default top_k is already 6
 python scripts/evaluate_rag.py --retrieval-mode vector
 python scripts/evaluate_rag.py --retrieval-mode hybrid --rerank
 python scripts/evaluate_rag.py --json eval/results.json
@@ -186,15 +193,30 @@ python scripts/evaluate_rag.py --generate --model llama3.2 --json eval/results.j
 
 ### Retrieval evaluation results
 
-Sample run on `docs/dspy.pdf` (9 questions, `top_k=5`, threshold `0.35`):
+Sample run on `docs/dspy.pdf` (9 questions, `top_k=6`, threshold `0.35`, 512-token chunks):
 
 | Retrieval | Page hit rate | Keyword recall | Zero-context | Mean retrieval |
 |---|---|---|---|---|
-| Vector only | 100% (8/8) | 96.3% | 0% | ~268 ms |
-| Hybrid (BM25 + vector) | 100% (8/8) | 96.3% | 0% | ~284 ms |
-| Hybrid + cross-encoder rerank | 100% (8/8) | 96.3% | 0% | ~1.56 s |
+| Vector only | 100% (8/8) | 96.3% | 0% | ~266 ms |
+| Hybrid (BM25 + vector) | 100% (8/8) | 92.6% | 0% | ~267 ms |
+| Hybrid + cross-encoder rerank | 100% (8/8) | 96.3% | 0% | ~1.84 s |
 
-The sample set is small and dense retrieval is already strong on this paper, so the hybrid numbers match it here. Hybrid retrieval mainly helps on larger documents with exact names, codes, or numbers, and the reranker improves ordering of near-tied chunks.
+The sample set is small and dense retrieval is already strong on this paper. Hybrid retrieval mainly helps on larger documents with exact names, codes, or numbers, and the reranker recovers keyword coverage when BM25 keyword hits crowd out broader chunks (as on "What is DSPy?"). Default `top_k` is `6` because 512-token chunks are half the size of the earlier 1024-token ones, so six chunks still fit comfortably in the 4096-token context window.
+
+## Performance notes (CPU)
+
+The app is honest about its performance on a local CPU, and a few settings matter a lot:
+
+- **Context window cap:** LlamaIndex's Ollama wrapper defaults to `context_window=-1`, which resolves to the model's maximum (131,072 for `llama3.2`) and sends `num_ctx=131072` to Ollama. On CPU that giant KV cache makes prompt evaluation extremely slow. Capping it at `4096` cut prompt evaluation for a ~2,000-token RAG prompt from **36.8 s to 0.2 s** in local benchmarks.
+- **Generation speed:** on this laptop (Ryzen 5 7535U, CPU-only, `llama3.2` Q4) generation runs at roughly **6–9 tokens/s**, so a concise ~120-token answer takes ~15–25 s regardless of retrieval.
+- **Answer cache:** identical questions with unchanged settings return instantly from the in-session answer cache. Changing documents, model, retrieval mode, top-k, threshold, temperature, rerank, or following a different chat history misses the cache; **Regenerate** always bypasses it.
+- **Fewer wasted LLM calls:** follow-up rewriting is limited to clearly context-dependent questions (summary/overview requests and standalone questions skip the extra call), and the reranker model plus embedding model stay cached in memory.
+- **Smaller chunks, one LLM call:** indexing now uses 512-token chunks (overlap 64) instead of 1024, so a top-5 prompt (~2,000 tokens) fits comfortably in the 4096-token window. With 1024-token chunks the prompt could exceed 4096 tokens, which made the compact synthesizer run a second refine call (roughly doubling answer time) or risk silent context truncation.
+- **Threads:** on this Ryzen 5 7535U, setting `OLLAMA_NUM_THREAD=12` improved prompt evaluation from ~48 s to ~31 s for a 2,500-token prompt.
+
+Measured in the app on this laptop (`llama3.2`, hybrid + rerank, 512-token chunks, `top_k=6`): first answers took **~45–90 s** (vs ~120–220 s before these changes; the spread depends on how long the model chooses to make its answer), a cached repeat came back in **~1 s**, and a follow-up took ~80–100 s including the extra query-rewrite call.
+
+If you raise `RAG_TOP_K` a lot or upload many documents, raise `OLLAMA_NUM_CTX` (e.g. `8192`) so the retrieved context still fits without truncation.
 
 ## How it works (RAG flow)
 
@@ -228,6 +250,7 @@ The sample set is small and dense retrieval is already strong on this paper, so 
 - [x] OCR support for scanned PDFs
 - [x] Evaluation harness (retrieval page-hit/keyword recall + optional answer checks)
 - [x] Unit tests, linting, and GitHub Actions CI
+- [x] CPU speed optimizations (context-window cap, keep-alive, answer cache)
 
 ## Optional: Qdrant notebook demo
 
@@ -257,6 +280,7 @@ Key improvements I made:
 - Added multi-PDF support: per-file cached indexes, cross-document retrieval fusion, and per-file/page citations
 - Added hybrid BM25 + vector retrieval with RRF fusion and cross-encoder reranking
 - Added local OCR fallback (`pypdfium2` + RapidOCR) so scanned/image-only PDFs can be indexed too
+- Added CPU speed optimizations: capped Ollama `num_ctx`, answer-token cap, keep-alive, tighter follow-up detection, and an answer cache
 - Added feedback/regenerate controls and a native dual light/dark Streamlit theme
 - Extracted testable RAG logic into `src/rag_utils.py`, added unit tests, ruff linting, and GitHub Actions CI
 - Added a retrieval/answer evaluation harness with a sample golden set for `docs/dspy.pdf`
