@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import tempfile
+import time
 import uuid
 from typing import Any
 from urllib.error import URLError
@@ -30,12 +31,16 @@ from llama_index.retrievers.bm25 import BM25Retriever
 
 from src.pdf_loader import load_pdf_documents, ocr_available
 from src.rag_utils import (
+    DEFAULT_CHUNK_OVERLAP,
+    DEFAULT_CHUNK_SIZE,
     DEFAULT_RERANK_MODEL,
+    AnswerCache,
     CitationPostprocessor,
     CrossEncoderReranker,
     HybridRetriever,
     MultiFileRetriever,
     ThresholdRetriever,
+    answer_cache_key,
     build_doc_stats,
     build_qa_prompt,
     build_source_payload,
@@ -56,7 +61,7 @@ DEFAULT_OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2")
 DEFAULT_OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 DEFAULT_EMBED_MODEL = os.getenv("EMBED_MODEL", "BAAI/bge-large-en-v1.5")
 DEFAULT_REQUEST_TIMEOUT = float(os.getenv("OLLAMA_REQUEST_TIMEOUT", "300"))
-DEFAULT_TOP_K = int(os.getenv("RAG_TOP_K", "5"))
+DEFAULT_TOP_K = int(os.getenv("RAG_TOP_K", "6"))
 DEFAULT_SCORE_THRESHOLD = float(os.getenv("RAG_SCORE_THRESHOLD", "0.35"))
 DEFAULT_TEMPERATURE = float(os.getenv("OLLAMA_TEMPERATURE", "0.1"))
 DEFAULT_PERSIST_DIR = os.getenv("RAG_PERSIST_DIR", ".cache/rag_indexes")
@@ -64,6 +69,15 @@ DEFAULT_PERSIST_INDEX = os.getenv("RAG_PERSIST_INDEX", "1").lower() not in {"0",
 DEFAULT_RETRIEVAL_MODE = os.getenv("RAG_RETRIEVAL_MODE", "hybrid").strip().lower()
 DEFAULT_RERANK = os.getenv("RAG_RERANK", "1").lower() not in {"0", "false", "no"}
 RERANK_MODEL_NAME = os.getenv("RAG_RERANK_MODEL", DEFAULT_RERANK_MODEL)
+# Keep num_ctx modest: LlamaIndex otherwise sends the model's max context (e.g. 131072),
+# which makes prompt evaluation many times slower on CPU.
+DEFAULT_NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", "4096"))
+DEFAULT_MAX_TOKENS = int(os.getenv("OLLAMA_MAX_TOKENS", "512"))
+DEFAULT_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "30m")
+# 0 = let Ollama auto-detect threads; set to logical core count (e.g. 12) to try faster CPU eval.
+DEFAULT_NUM_THREAD = int(os.getenv("OLLAMA_NUM_THREAD", "0"))
+DEFAULT_CHUNK_SIZE = int(os.getenv("RAG_CHUNK_SIZE", str(DEFAULT_CHUNK_SIZE)))
+DEFAULT_CHUNK_OVERLAP = int(os.getenv("RAG_CHUNK_OVERLAP", str(DEFAULT_CHUNK_OVERLAP)))
 
 st.set_page_config(page_title=APP_TITLE, page_icon="📄", layout="wide")
 
@@ -77,12 +91,24 @@ def load_llm(
     request_timeout: float,
     base_url: str,
     temperature: float,
+    num_ctx: int,
+    max_tokens: int,
+    keep_alive: str,
+    num_thread: int,
 ) -> Ollama:
+    additional_kwargs: dict[str, Any] = {}
+    if max_tokens > 0:
+        additional_kwargs["num_predict"] = max_tokens
+    if num_thread > 0:
+        additional_kwargs["num_thread"] = num_thread
     return Ollama(
         model=model_name,
         request_timeout=request_timeout,
         base_url=base_url,
         temperature=temperature,
+        context_window=num_ctx,
+        keep_alive=keep_alive,
+        additional_kwargs=additional_kwargs,
     )
 
 
@@ -114,11 +140,13 @@ def clear_documents() -> None:
         "llm",
         "index_cache",
         "docs_cache",
+        "answer_cache",
     ):
         st.session_state.pop(key, None)
     st.session_state.setdefault("documents", {})
     st.session_state.setdefault("index_cache", {})
     st.session_state.setdefault("docs_cache", {})
+    st.session_state.setdefault("answer_cache", AnswerCache())
     st.session_state["uploader_key"] = st.session_state.get("uploader_key", 0) + 1
     reset_chat()
 
@@ -189,17 +217,21 @@ def get_index_for_file(
 ):
     """Build, load, or reuse a vector index for the uploaded document."""
     cache = st.session_state.setdefault("index_cache", {})
-    index_key = f"{file_sig}::{embed_model_name}::{int(persist_index)}"
+    chunk_sig = f"c{DEFAULT_CHUNK_SIZE}-o{DEFAULT_CHUNK_OVERLAP}"
+    index_key = f"{file_sig}::{embed_model_name}::{int(persist_index)}::{chunk_sig}"
     if index_key in cache:
         return cache[index_key], False
 
     embed_model = load_embed_model(embed_model_name)
     Settings.embed_model = embed_model
-    Settings.chunk_size = 1024
-    Settings.chunk_overlap = 128
+    Settings.chunk_size = DEFAULT_CHUNK_SIZE
+    Settings.chunk_overlap = DEFAULT_CHUNK_OVERLAP
 
     persist_dir = get_persist_dir(
-        file_sig=file_sig, embed_model_name=embed_model_name, base_dir=DEFAULT_PERSIST_DIR
+        file_sig=file_sig,
+        embed_model_name=embed_model_name,
+        base_dir=DEFAULT_PERSIST_DIR,
+        chunk_sig=chunk_sig,
     )
     loaded_from_disk = False
 
@@ -301,6 +333,7 @@ st.session_state.setdefault("docs_cache", {})
 st.session_state.setdefault("pdf_preview_cache", {})
 st.session_state.setdefault("documents", {})
 st.session_state.setdefault("bm25_retrievers", {})
+st.session_state.setdefault("answer_cache", AnswerCache())
 
 if "messages" not in st.session_state:
     reset_chat()
@@ -385,6 +418,12 @@ with st.sidebar:
     st.caption(f"Ollama URL: `{DEFAULT_OLLAMA_BASE_URL}`")
     st.caption(f"Persistent index: {'on' if DEFAULT_PERSIST_INDEX else 'off'}")
     st.caption(f"Scanned-PDF OCR: {'available' if ocr_available() else 'not installed'}")
+    st.caption(
+        f"LLM context: {DEFAULT_NUM_CTX} tokens | max answer: {DEFAULT_MAX_TOKENS} tokens"
+    )
+    st.caption(
+        f"Chunking: {DEFAULT_CHUNK_SIZE} tokens (overlap {DEFAULT_CHUNK_OVERLAP})"
+    )
 
     ollama_ok, ollama_msg = check_ollama_status(DEFAULT_OLLAMA_BASE_URL)
     if ollama_ok:
@@ -398,6 +437,10 @@ with st.sidebar:
         DEFAULT_REQUEST_TIMEOUT,
         DEFAULT_OLLAMA_BASE_URL,
         temperature,
+        DEFAULT_NUM_CTX,
+        DEFAULT_MAX_TOKENS,
+        DEFAULT_KEEP_ALIVE,
+        DEFAULT_NUM_THREAD,
     )
     Settings.llm = llm
     st.session_state.llm = llm
@@ -587,6 +630,11 @@ for idx, message in enumerate(st.session_state.messages):
                         st.markdown(f"**{i}. {src['name']}{src.get('score', '')}**")
                         st.caption(src["preview"])
 
+            if message.get("cached"):
+                st.caption("Cached answer")
+            elif message.get("elapsed") is not None:
+                st.caption(f"Generated in {message['elapsed']:.1f} s")
+
             is_last = idx == len(st.session_state.messages) - 1
             with st.container(horizontal=True, vertical_alignment="center", gap="small"):
                 st.feedback(
@@ -599,6 +647,7 @@ for idx, message in enumerate(st.session_state.messages):
                     key=f"regen_{message['id']}",
                     icon=":material/refresh:",
                 ):
+                    st.session_state["skip_cache"] = True
                     st.session_state.messages.pop()
                     if (
                         st.session_state.messages
@@ -619,73 +668,120 @@ if prompt:
         st.warning("Upload and index a PDF in the sidebar first.")
         st.stop()
 
+    t_start = time.perf_counter()
+    skip_cache = bool(st.session_state.pop("skip_cache", False))
     history_before = list(st.session_state.messages)
     st.session_state.messages.append(_new_message("user", prompt))
     with st.chat_message("user"):
         st.markdown(prompt)
+
+    active_docs = st.session_state.get("documents") or {}
+    docs_sig = "|".join(sorted(active_docs.keys()))
+    use_history = bool(history_before) and needs_history(prompt)
+    history_sig = (
+        " ".join(
+            f"{m.get('role')}:{' '.join(str(m.get('content', '')).split())[:200]}"
+            for m in history_before[-2:]
+        )
+        if use_history
+        else ""
+    )
+    cache_key = answer_cache_key(
+        documents_sig=f"{docs_sig}|embed={DEFAULT_EMBED_MODEL}",
+        question=prompt,
+        history_sig=history_sig,
+        model=str(getattr(st.session_state.get("llm"), "model", "")),
+        temperature=temperature,
+        top_k=top_k,
+        retrieval_mode=retrieval_mode,
+        rerank=rerank,
+        rerank_model=RERANK_MODEL_NAME,
+        score_threshold=score_threshold,
+    )
+    answer_cache: AnswerCache = st.session_state.setdefault("answer_cache", AnswerCache())
+    cached = None if skip_cache else answer_cache.get(cache_key)
 
     with st.chat_message("assistant"):
         message_placeholder = st.empty()
         full_response = ""
         source_payload: list[dict] = []
         search_query = prompt
+        cached_hit = cached is not None
+        elapsed: float | None = None
 
-        try:
-            llm = st.session_state.llm
-            if history_before and needs_history(prompt):
-                search_query = condense_question(prompt, history_before, llm)
+        if cached is not None:
+            full_response = cached["content"]
+            source_payload = cached.get("sources", [])
+            search_query = cached.get("search_query", prompt)
+            message_placeholder.markdown(full_response)
+        else:
+            try:
+                llm = st.session_state.llm
+                if use_history:
+                    search_query = condense_question(prompt, history_before, llm)
 
-            overview = is_overview_query(search_query)
-            reranker = None
-            if rerank and not overview:
-                try:
-                    reranker = load_reranker(RERANK_MODEL_NAME)
-                except Exception as rerank_error:
-                    st.warning(
-                        f"Reranker unavailable ({rerank_error}); using retrieval order instead."
+                overview = is_overview_query(search_query)
+                reranker = None
+                if rerank and not overview:
+                    try:
+                        reranker = load_reranker(RERANK_MODEL_NAME)
+                    except Exception as rerank_error:
+                        st.warning(
+                            f"Reranker unavailable ({rerank_error}); using retrieval order instead."
+                        )
+                docstores = [entry["docstore"] for entry in active_docs.values()]
+                selected_nodes = retrieve_grounding_nodes(
+                    retriever=st.session_state.retriever,
+                    docstore=docstores,
+                    question=search_query,
+                    score_threshold=score_threshold,
+                    overview=overview,
+                    # Every retriever already applied the relevance threshold.
+                    apply_threshold=False,
+                    reranker=reranker,
+                    final_k=None if overview else top_k,
+                )
+
+                if not selected_nodes:
+                    full_response = (
+                        "I couldn't find relevant information in the uploaded document for this question. "
+                        "Try rephrasing it, asking about a more specific topic, or lowering the relevance threshold."
                     )
-            active_docs = st.session_state.get("documents") or {}
-            docstores = [entry["docstore"] for entry in active_docs.values()]
-            selected_nodes = retrieve_grounding_nodes(
-                retriever=st.session_state.retriever,
-                docstore=docstores,
-                question=search_query,
-                score_threshold=score_threshold,
-                overview=overview,
-                # Every retriever already applied the relevance threshold.
-                apply_threshold=False,
-                reranker=reranker,
-                final_k=None if overview else top_k,
-            )
+                    message_placeholder.markdown(full_response)
+                else:
+                    tagged_nodes = CitationPostprocessor().postprocess_nodes(selected_nodes)
+                    synthesizer = get_response_synthesizer(
+                        llm=llm,
+                        streaming=True,
+                        text_qa_template=build_qa_prompt(),
+                    )
+                    streaming_response = synthesizer.synthesize(search_query, nodes=tagged_nodes)
+                    for chunk in streaming_response.response_gen:
+                        full_response += chunk
+                        message_placeholder.markdown(full_response + "▌")
+                    message_placeholder.markdown(full_response or "_No response generated._")
+                    source_payload = build_source_payload(selected_nodes)
 
-            if not selected_nodes:
-                full_response = (
-                    "I couldn't find relevant information in the uploaded document for this question. "
-                    "Try rephrasing it, asking about a more specific topic, or lowering the relevance threshold."
+            except Exception as e:
+                error_msg = (
+                    f"Error while generating a response: {e}\n\n"
+                    "Tips: make sure Ollama is running and the selected model is pulled "
+                    "(e.g. `ollama pull llama3.2`)."
                 )
-                message_placeholder.markdown(full_response)
-            else:
-                tagged_nodes = CitationPostprocessor().postprocess_nodes(selected_nodes)
-                synthesizer = get_response_synthesizer(
-                    llm=llm,
-                    streaming=True,
-                    text_qa_template=build_qa_prompt(),
-                )
-                streaming_response = synthesizer.synthesize(search_query, nodes=tagged_nodes)
-                for chunk in streaming_response.response_gen:
-                    full_response += chunk
-                    message_placeholder.markdown(full_response + "▌")
-                message_placeholder.markdown(full_response or "_No response generated._")
-                source_payload = build_source_payload(selected_nodes)
+                message_placeholder.error(error_msg)
+                full_response = error_msg
 
-        except Exception as e:
-            error_msg = (
-                f"Error while generating a response: {e}\n\n"
-                "Tips: make sure Ollama is running and the selected model is pulled "
-                "(e.g. `ollama pull llama3.2`)."
-            )
-            message_placeholder.error(error_msg)
-            full_response = error_msg
+            elapsed = time.perf_counter() - t_start
+            if full_response and not full_response.startswith("Error while generating"):
+                answer_cache.put(
+                    cache_key,
+                    {
+                        "content": full_response,
+                        "sources": source_payload,
+                        "search_query": search_query,
+                        "elapsed": elapsed,
+                    },
+                )
 
     st.session_state.messages.append(
         _new_message(
@@ -693,6 +789,8 @@ if prompt:
             full_response,
             sources=source_payload,
             rewritten_query=search_query if search_query != prompt else None,
+            elapsed=elapsed,
+            cached=cached_hit,
         )
     )
     st.rerun()

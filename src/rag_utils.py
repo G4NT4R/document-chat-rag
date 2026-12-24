@@ -6,6 +6,7 @@ Kept free of Streamlit imports so the logic can be unit-tested and reused by scr
 import hashlib
 import math
 import re
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,9 @@ MAX_OVERVIEW_VECTOR_HITS = 2
 MAX_OVERVIEW_SAMPLE = 4
 MAX_OVERVIEW_CHUNKS = 6
 DEFAULT_RERANK_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+# 512-token chunks keep a top-5 prompt inside a 4096-token window (one LLM call).
+DEFAULT_CHUNK_SIZE = 512
+DEFAULT_CHUNK_OVERLAP = 64
 
 
 def file_signature(name: str, data: bytes) -> str:
@@ -32,10 +36,16 @@ def safe_slug(value: str) -> str:
 
 
 def get_persist_dir(
-    *, file_sig: str, embed_model_name: str, base_dir: str = ".cache/rag_indexes"
+    *,
+    file_sig: str,
+    embed_model_name: str,
+    base_dir: str = ".cache/rag_indexes",
+    chunk_sig: str = "",
 ) -> Path:
-    """Directory used to persist the vector index for a file + embedding model pair."""
-    digest = hashlib.sha256(f"{file_sig}::{embed_model_name}".encode()).hexdigest()[:16]
+    """Directory used to persist the vector index for a file + embedding model + chunking."""
+    digest = hashlib.sha256(
+        f"{file_sig}::{embed_model_name}::{chunk_sig}".encode()
+    ).hexdigest()[:16]
     return Path(base_dir) / f"{digest}-{safe_slug(embed_model_name)}"
 
 
@@ -258,8 +268,15 @@ SUMMARY_PATTERN = re.compile(
 )
 
 FOLLOWUP_PATTERN = re.compile(
-    r"\b(it|its|it's|they|them|their|this|that|these|those|he|she|his|her|"
-    r"also|too|else|more|what about|how about|and|but|why|elaborate|continue)\b",
+    r"^\s*(and|but|so|also|why|how so|what about|how about|what else|anything else|"
+    r"elaborate|continue|go on|tell me more|explain more|more)\b"
+    r"|\b(what about|how about|what else|anything else|tell me more|explain more|"
+    r"go on|elaborate|continue)\b",
+    re.IGNORECASE,
+)
+
+ANAPHORA_PATTERN = re.compile(
+    r"\b(it|its|it's|they|them|their|this|that|these|those|he|she|his|her)\b",
     re.IGNORECASE,
 )
 
@@ -270,14 +287,24 @@ def is_overview_query(question: str) -> bool:
 
 
 def needs_history(question: str) -> bool:
-    """Heuristic: should this question be rewritten using the chat history?"""
+    """Heuristic: should this question be rewritten using the chat history?
+
+    Errs on the side of standalone questions (e.g. "What is DSPy and what are its
+    core abstractions?") to avoid an extra slow LLM call before every retrieval.
+    """
     q = (question or "").strip()
     if not q:
         return False
+    # Summary/overview requests are self-contained and need document-wide retrieval;
+    # rewriting them from chat history can turn them into an unrelated question.
+    if is_overview_query(q):
+        return False
     words = re.findall(r"\w+", q)
-    if len(words) <= 5:
+    if FOLLOWUP_PATTERN.search(q):
         return True
-    return len(words) <= 18 and bool(FOLLOWUP_PATTERN.search(q.lower()))
+    if len(words) <= 4:
+        return True
+    return len(words) <= 8 and bool(ANAPHORA_PATTERN.search(q))
 
 
 def condense_question(question: str, history: list[dict], llm: Any) -> str:
@@ -412,3 +439,62 @@ def build_source_payload(source_nodes) -> list[dict]:
             preview = preview[:500] + "..."
         source_payload.append({"name": source_name, "score": score_str, "preview": preview})
     return source_payload
+
+
+class AnswerCache:
+    """Small in-memory LRU cache for generated answers keyed by question + settings."""
+
+    def __init__(self, max_entries: int = 64) -> None:
+        self.max_entries = max_entries
+        self._items: OrderedDict[str, dict] = OrderedDict()
+
+    def get(self, key: str):
+        value = self._items.get(key)
+        if value is not None:
+            self._items.move_to_end(key)
+        return value
+
+    def put(self, key: str, value: dict) -> None:
+        if self.max_entries <= 0:
+            return
+        self._items[key] = value
+        self._items.move_to_end(key)
+        while len(self._items) > self.max_entries:
+            self._items.popitem(last=False)
+
+    def clear(self) -> None:
+        self._items.clear()
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __contains__(self, key: str) -> bool:
+        return key in self._items
+
+
+def answer_cache_key(
+    *,
+    documents_sig: str,
+    question: str,
+    model: str = "",
+    history_sig: str = "",
+    temperature: float = 0.0,
+    top_k: int = 5,
+    retrieval_mode: str = "hybrid",
+    rerank: bool = False,
+    rerank_model: str = "",
+    score_threshold: float = 0.35,
+) -> str:
+    """Deterministic cache key that changes with documents, question, history, and settings."""
+    parts = [
+        f"docs={documents_sig}",
+        f"q={' '.join((question or '').split()).lower()}",
+        f"hist={history_sig}",
+        f"model={model}",
+        f"temp={temperature}",
+        f"k={top_k}",
+        f"mode={retrieval_mode}",
+        f"rerank={int(bool(rerank))}:{rerank_model}",
+        f"thr={score_threshold}",
+    ]
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()

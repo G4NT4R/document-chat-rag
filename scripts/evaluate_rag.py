@@ -36,6 +36,8 @@ from llama_index.retrievers.bm25 import BM25Retriever  # noqa: E402
 
 from src.pdf_loader import load_pdf_documents  # noqa: E402
 from src.rag_utils import (  # noqa: E402
+    DEFAULT_CHUNK_OVERLAP,
+    DEFAULT_CHUNK_SIZE,
     DEFAULT_RERANK_MODEL,
     CitationPostprocessor,
     CrossEncoderReranker,
@@ -57,7 +59,7 @@ def parse_args() -> argparse.Namespace:
         default=ROOT / "eval" / "dspy_golden.json",
         help="JSON list of {question, expected_pages, expected_keywords}.",
     )
-    parser.add_argument("--top-k", type=int, default=int(os.getenv("RAG_TOP_K", "5")))
+    parser.add_argument("--top-k", type=int, default=int(os.getenv("RAG_TOP_K", "6")))
     parser.add_argument(
         "--threshold", type=float, default=float(os.getenv("RAG_SCORE_THRESHOLD", "0.35"))
     )
@@ -108,14 +110,20 @@ def load_or_build_index(
 ):
     data = pdf_path.read_bytes()
     file_sig = file_signature(pdf_path.name, data)
+    chunk_size = int(os.getenv("RAG_CHUNK_SIZE", str(DEFAULT_CHUNK_SIZE)))
+    chunk_overlap = int(os.getenv("RAG_CHUNK_OVERLAP", str(DEFAULT_CHUNK_OVERLAP)))
+    chunk_sig = f"c{chunk_size}-o{chunk_overlap}"
     persist_path = get_persist_dir(
-        file_sig=file_sig, embed_model_name=embed_model_name, base_dir=persist_dir
+        file_sig=file_sig,
+        embed_model_name=embed_model_name,
+        base_dir=persist_dir,
+        chunk_sig=chunk_sig,
     )
 
     embed_model = HuggingFaceEmbedding(model_name=embed_model_name, trust_remote_code=True)
     Settings.embed_model = embed_model
-    Settings.chunk_size = 1024
-    Settings.chunk_overlap = 128
+    Settings.chunk_size = chunk_size
+    Settings.chunk_overlap = chunk_overlap
 
     if persist and persist_path.exists():
         storage_context = StorageContext.from_defaults(persist_dir=str(persist_path))

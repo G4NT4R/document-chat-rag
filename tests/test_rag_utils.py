@@ -1,4 +1,4 @@
-"""Unit tests for the UI-independent RAG helpers in src/rag_utils.py."""
+﻿"""Unit tests for the UI-independent RAG helpers in src/rag_utils.py."""
 
 import math
 from pathlib import Path
@@ -7,11 +7,13 @@ import pytest
 from llama_index.core.schema import NodeWithScore, QueryBundle, TextNode
 
 from src.rag_utils import (
+    AnswerCache,
     CitationPostprocessor,
     CrossEncoderReranker,
     HybridRetriever,
     MultiFileRetriever,
     ThresholdRetriever,
+    answer_cache_key,
     build_doc_stats,
     build_qa_prompt,
     build_source_payload,
@@ -117,6 +119,13 @@ def test_get_persist_dir_is_stable_and_model_specific(tmp_path):
     dir_a = get_persist_dir(file_sig=sig, embed_model_name="BAAI/bge-large-en-v1.5", base_dir=str(tmp_path))
     dir_b = get_persist_dir(file_sig=sig, embed_model_name="BAAI/bge-large-en-v1.5", base_dir=str(tmp_path))
     dir_c = get_persist_dir(file_sig=sig, embed_model_name="other/model", base_dir=str(tmp_path))
+    dir_chunked = get_persist_dir(
+        file_sig=sig,
+        embed_model_name="BAAI/bge-large-en-v1.5",
+        base_dir=str(tmp_path),
+        chunk_sig="c512-o64",
+    )
+    assert dir_chunked != dir_a
     assert dir_a == dir_b
     assert dir_a != dir_c
     assert dir_a.parent == tmp_path
@@ -138,7 +147,12 @@ def test_needs_history_heuristics():
     assert needs_history("What about its limitations?")
     assert needs_history("Why?")
     assert needs_history("And how does it compile?")
+    assert needs_history("How does it work?")
     assert not needs_history("")
+    assert not needs_history("What is DSPy and what are its core abstractions?")
+    assert not needs_history("Explain bootstrapping optimizers in detail")
+    assert not needs_history("Summarize this document in 3 bullet points.")
+    assert not needs_history("What is this document about?")
     assert not needs_history(
         "Describe the GSM8K math word problem experiments reported in section five of the paper."
     )
@@ -472,3 +486,69 @@ def test_retrieve_grounding_nodes_overview_samples_each_docstore():
     assert "va" in ids
     assert "a1" in ids and "a10" in ids
     assert "b1" in ids and "b10" in ids
+
+
+def test_answer_cache_key_changes_with_settings_and_normalizes_question():
+    base = dict(
+        documents_sig="a.pdf:1:abc",
+        question="What is DSPy?",
+        model="llama3.2",
+        history_sig="",
+        temperature=0.1,
+        top_k=5,
+        retrieval_mode="hybrid",
+        rerank=True,
+        rerank_model="cross-encoder/ms-marco-MiniLM-L-6-v2",
+        score_threshold=0.35,
+    )
+    key = answer_cache_key(**base)
+    assert key == answer_cache_key(**{**base, "question": "  what   is dspy? "})
+    assert key == answer_cache_key(**base)
+    for field, value in [
+        ("question", "What is Lance?"),
+        ("top_k", 6),
+        ("rerank", False),
+        ("retrieval_mode", "vector"),
+        ("model", "llama3.1"),
+        ("documents_sig", "b.pdf:1:def"),
+        ("history_sig", "user:hi"),
+        ("score_threshold", 0.5),
+    ]:
+        assert answer_cache_key(**{**base, field: value}) != key
+
+
+def test_answer_cache_is_lru_bounded_and_can_be_cleared():
+    cache = AnswerCache(max_entries=2)
+    cache.put("a", {"content": "A"})
+    cache.put("b", {"content": "B"})
+    assert cache.get("a") == {"content": "A"}  # "a" becomes most recently used
+    cache.put("c", {"content": "C"})
+
+    assert "b" not in cache
+    assert cache.get("b") is None
+    assert len(cache) == 2
+    assert cache.get("a") == {"content": "A"}
+    assert cache.get("c") == {"content": "C"}
+
+    cache.clear()
+    assert len(cache) == 0
+    assert AnswerCache(max_entries=0).get("x") is None
+    empty = AnswerCache(max_entries=0)
+    empty.put("x", {"content": "X"})
+    assert len(empty) == 0
+
+
+def test_ollama_llm_uses_configured_context_window_and_options():
+    pytest.importorskip("llama_index.llms.ollama")
+    from llama_index.llms.ollama import Ollama
+
+    llm = Ollama(
+        model="llama3.2",
+        context_window=4096,
+        keep_alive="30m",
+        additional_kwargs={"num_predict": 512},
+    )
+    options = llm._model_kwargs
+    assert options["num_ctx"] == 4096
+    assert options["num_predict"] == 512
+    assert llm.keep_alive == "30m"
